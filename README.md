@@ -8,39 +8,41 @@ Sempre tive um problema chato de passar arquivos pelo WhatsApp Web ou ter que fa
 - Aceita **qualquer tipo de arquivo** (foto, vídeo, PDF, ZIP, APK, documento, o que precisar) sem comprimir e sem perder qualidade.
 - Passa tudo direto no seu Wi-Fi, sem subir nada pra nuvem.
 - Já gera o **QR Code** na tela do app pra você só apontar a câmera do celular.
+- Tem botão no topo pra **desligar e religar o servidor** sem precisar fechar o app.
 - Também tem um campinho de **texto / link rápido** pra copiar e colar coisas entre o PC e o celular na hora.
 
 ## Como usar
 
-Você só precisa ter **Python 3** instalado (não precisa baixar nenhuma biblioteca extra, usa só o que já vem no Python).
+### Jeito mais fácil (Windows — só baixar e abrir)
+1. Baixe o executável **[HomeTransfer.exe](https://github.com/peusucodemanga/HomeTransfer/releases/latest/download/HomeTransfer.exe)** na aba **[Releases](https://github.com/peusucodemanga/HomeTransfer/releases/latest)**.
+2. Dê dois cliques no `HomeTransfer.exe` — não precisa instalar Python nem nada (se o Firewall do Windows perguntar na primeira vez, clique em **Permitir acesso** na rede privada).
 
-### 1. Abra o app no PC
-Clone ou baixe o repositório e rode:
+### Rodando pelo código-fonte (Windows, Linux ou Mac)
+Se preferir rodar direto com **Python 3** (não precisa instalar nenhuma biblioteca extra):
 
 ```bash
 python app.pyw
 ```
 
-*(No Windows, dá pra abrir clicando direto em `app.pyw` também.)*
-
-Se quiser rodar **só o servidor** sem a janela do app (funciona em Windows, Linux ou Mac):
+Ou pra rodar **só o servidor** no terminal (sem a janela do app):
 
 ```bash
 python server.py
 ```
 
-### 2. Conecte o celular
-Deixe o celular e o PC no **mesmo Wi-Fi** e aponte a câmera do celular pro **QR Code** que aparece no lado direito do app (ou digite o endereço `http://SEU-IP:8766/` no navegador do celular).
+---
 
-### 3. Mande e baixe os arquivos
-- **Celular → PC:** no site do celular, toque em **Enviar arquivos** e escolha o que quiser. Ele aparece na hora na lista do app do PC e fica salvo em `Downloads/Transferir-Celular`.
-- **PC → Celular:** no app do PC, clique em **Anexar arquivos** (ou jogue direto na pasta `Downloads/Transferir-Celular`) e baixe pelo celular — um por um ou tudo junto em `.zip`.
-- **Links / textos rápidos:** cola no campo de texto de um lado e clica em **Copiar** no outro.
+### Conectando o celular e passando arquivos
+1. Deixe o celular e o PC no **mesmo Wi-Fi** e aponte a câmera do celular pro **QR Code** que aparece no lado direito do app (ou digite o endereço `http://SEU-IP:8766/` no navegador do celular).
+2. **Celular → PC:** no site do celular, toque em **Enviar arquivos** e escolha o que quiser. Ele aparece na hora na lista do app do PC e vai direto pra sua pasta `Downloads`.
+3. **PC → Celular:** no app do PC, clique em **Anexar arquivos** e escolha qualquer arquivo do computador pra liberar o download no celular — um por um ou tudo junto em `.zip`.
+4. **Ligar / desligar o site:** clique no botão **Desligar servidor / Ligar servidor** no topo do app pra pausar ou religar o link na hora sem fechar a janela.
+5. **Links / textos rápidos:** cola no campo de texto de um lado e clica em **Copiar** no outro.
 
-> **Dica:** se o endereço não abrir no celular, confere se os dois estão no mesmo Wi-Fi, se o Firewall liberou o Python na rede local e se não tem VPN ligada.
+> **Dica:** se o endereço não abrir no celular, confere se os dois estão no mesmo Wi-Fi, se o Firewall liberou o `HomeTransfer.exe` (ou o Python) na rede local e se não tem VPN ligada.
 
 ## Arquivos do projeto
 
-- `app.pyw` - aplicativo nativo do PC (janela com lista de arquivos, QR Code e controle do servidor).
-- `server.py` - servidor local Wi-Fi que abre o site pro celular.
-- `make_icon.py` - script que gera o ícone `transferir.ico` pra colocar no atalho.
+- `app.pyw` - aplicativo nativo do PC (janela com lista de arquivos, QR Code e botão de ligar/desligar o servidor).
+- `server.py` - servidor local Wi-Fi que abre o site pro celular (embutido no app e também roda sozinho).
+- `make_icon.py` - script que gera os ícones `hometransfer.ico` / `hometransfer.png`.

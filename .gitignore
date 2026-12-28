@@ -4,3 +4,7 @@ server.log
 *.lnk
 .DS_Store
 .app-profile/
+build/
+dist/
+*.spec
+*.exe

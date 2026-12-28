@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """
 HomeTransfer — App & Servidor Local Wi-Fi (PC <-> Celular)
+- Arquivos enviados do celular vão direto para a pasta Downloads do PC
+- Arquivos anexados no PC ficam disponíveis no celular sem duplicar arquivos grandes
 - Envio e download bidirecional em qualidade original (streaming até 4 GB)
-- QR Code embutido na interface (zero dependências externas)
+- QR Code e ícone unificado (transferir.png) embutidos (zero dependências externas)
 - Notas/links rápidos entre PC e celular
 - Acesso restrito exclusivamente à rede local (LAN)
 """
@@ -15,7 +17,6 @@ import pathlib
 import re
 import shutil
 import socket
-import subprocess
 import sys
 import threading
 import time
@@ -26,18 +27,164 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("TRANSFER_PORT", "8766"))
 APP_DIR = pathlib.Path(__file__).resolve().parent
-SHARE_DIR = pathlib.Path(os.environ.get("TRANSFER_DIR") or (pathlib.Path.home() / "Downloads" / "Transferir-Celular"))
-SHARE_DIR.mkdir(parents=True, exist_ok=True)
+DOWNLOADS_DIR = pathlib.Path(os.environ.get("TRANSFER_DIR") or (pathlib.Path.home() / "Downloads"))
+DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+# Backward-compatible alias
+SHARE_DIR = DOWNLOADS_DIR
+
+STATE_DIR = pathlib.Path(os.environ.get("LOCALAPPDATA") or (pathlib.Path.home() / ".config")) / "HomeTransfer"
+STATE_DIR.mkdir(parents=True, exist_ok=True)
+MANIFEST_FILE = STATE_DIR / "files.json"
+
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024  # 4 GB
 CHUNK_SIZE = 256 * 1024
 
 LOCK = threading.Lock()
 NOTES = []  # [{"id", "text", "at"}]
 SERVER_REF = None
+SHUTDOWN_HOOK = None
+
+
+def resource_path(filename: str) -> pathlib.Path:
+    base = pathlib.Path(getattr(sys, "_MEIPASS", APP_DIR))
+    p = base / filename
+    if p.exists():
+        return p
+    return APP_DIR / filename
+
+
+def get_notes():
+    with LOCK:
+        return list(NOTES)
+
+
+def add_note(text: str):
+    txt = str(text or "").strip()
+    if not txt:
+        return None
+    entry = {
+        "id": uuid.uuid4().hex[:8],
+        "text": txt[:4000],
+        "at": datetime.datetime.now().strftime("%H:%M"),
+    }
+    with LOCK:
+        NOTES.insert(0, entry)
+        del NOTES[12:]
+    return entry
+
+
+def delete_note(nid: str):
+    with LOCK:
+        NOTES[:] = [n for n in NOTES if n["id"] != nid]
+
+
+def _load_manifest_unlocked():
+    if not MANIFEST_FILE.exists():
+        return []
+    try:
+        data = json.loads(MANIFEST_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return data
+    except Exception:
+        pass
+    return []
+
+
+def _save_manifest_unlocked(entries):
+    try:
+        MANIFEST_FILE.write_text(json.dumps(entries, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def register_file(file_path: pathlib.Path, source: str = "pc") -> dict:
+    resolved = file_path.resolve()
+    with LOCK:
+        entries = _load_manifest_unlocked()
+        for e in entries:
+            if e.get("path") == str(resolved):
+                e["added"] = int(time.time())
+                _save_manifest_unlocked(entries)
+                return e
+        entry = {
+            "id": uuid.uuid4().hex[:12],
+            "name": resolved.name,
+            "path": str(resolved),
+            "source": source,
+            "added": int(time.time()),
+        }
+        entries.insert(0, entry)
+        _save_manifest_unlocked(entries)
+        return entry
+
+
+def unregister_file(file_id: str, delete_from_disk: bool = False) -> bool:
+    with LOCK:
+        entries = _load_manifest_unlocked()
+        target = None
+        kept = []
+        for e in entries:
+            if e.get("id") == file_id:
+                target = e
+            else:
+                kept.append(e)
+        if not target:
+            return False
+        _save_manifest_unlocked(kept)
+    if delete_from_disk:
+        try:
+            p = pathlib.Path(target["path"])
+            if p.exists() and p.is_file():
+                p.unlink()
+        except Exception:
+            pass
+    return True
+
+
+def get_entry_by_id(file_id: str):
+    with LOCK:
+        for e in _load_manifest_unlocked():
+            if e.get("id") == file_id:
+                return dict(e)
+    return None
+
+
+def list_shared_files():
+    with LOCK:
+        entries = _load_manifest_unlocked()
+        valid = []
+        changed = False
+        items = []
+        for e in entries:
+            p = pathlib.Path(e.get("path", ""))
+            if not p.is_file():
+                changed = True
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                changed = True
+                continue
+            valid.append(e)
+            ext = p.suffix.lower().lstrip(".")
+            mtime = int(e.get("added") or st.st_mtime)
+            items.append({
+                "id": e["id"],
+                "name": p.name,
+                "path": str(p),
+                "size": st.st_size,
+                "mtime": mtime,
+                "date": datetime.datetime.fromtimestamp(st.st_mtime).strftime("%d/%m %H:%M"),
+                "ext": ext,
+                "source": e.get("source", "pc"),
+            })
+        if changed:
+            _save_manifest_unlocked(valid)
+    items.sort(key=lambda x: x["mtime"], reverse=True)
+    return items
 
 
 def detect_lan_ip() -> str:
-    # Prefer actual Wi-Fi/LAN IPv4 (192.168.x.x / 10.x.x.x)
     candidates = []
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
@@ -89,51 +236,18 @@ def sanitize_filename(raw: str) -> str:
     return name
 
 
-def unique_path(filename: str) -> pathlib.Path:
-    base = SHARE_DIR / filename
+def unique_download_path(filename: str) -> pathlib.Path:
+    base = DOWNLOADS_DIR / filename
     if not base.exists():
         return base
     stem = base.stem
     suf = base.suffix
     idx = 2
     while True:
-        cand = SHARE_DIR / f"{stem} ({idx}){suf}"
+        cand = DOWNLOADS_DIR / f"{stem} ({idx}){suf}"
         if not cand.exists():
             return cand
         idx += 1
-
-
-def safe_resolve(filename: str):
-    if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
-        return None
-    target = (SHARE_DIR / filename).resolve()
-    try:
-        if target.parent != SHARE_DIR.resolve():
-            return None
-    except Exception:
-        return None
-    return target
-
-
-def list_shared_files():
-    items = []
-    for p in SHARE_DIR.iterdir():
-        if not p.is_file() or p.name.endswith(".uploading.part"):
-            continue
-        try:
-            st = p.stat()
-            ext = p.suffix.lower().lstrip(".")
-            items.append({
-                "name": p.name,
-                "size": st.st_size,
-                "mtime": int(st.st_mtime),
-                "date": datetime.datetime.fromtimestamp(st.st_mtime).strftime("%d/%m %H:%M"),
-                "ext": ext,
-            })
-        except OSError:
-            continue
-    items.sort(key=lambda x: x["mtime"], reverse=True)
-    return items
 
 
 HTML_PAGE = r"""<!doctype html>
@@ -142,19 +256,18 @@ HTML_PAGE = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>HomeTransfer · PC ↔ Celular</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%232563eb'/%3E%3Cstop offset='1' stop-color='%230d9488'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='url(%23g)'/%3E%3Cpath d='M16 24h26l-7-7 3-3 12 12-12 12-3-3 7-7H16v-4zm32 16H22l7 7-3 3-12-12 12-12 3 3-7 7h26v4z' fill='%23fff'/%3E%3C/svg%3E">
+<link rel="icon" type="image/png" href="/icon.png">
 <style>
   :root {
-    --bg: #0b1120;
-    --surface: #121b2f;
-    --surface2: #19253f;
-    --border: rgba(148,163,184,.18);
-    --text: #f1f5f9;
-    --muted: #94a3b8;
-    --primary: #3b82f6;
+    --bg: #070709;
+    --surface: #0f0f12;
+    --surface2: #17171c;
+    --border: rgba(255,255,255,.09);
+    --text: #f4f4f5;
+    --muted: #a1a1aa;
+    --primary: #1d4ed8;
     --primary-hover: #2563eb;
-    --teal: #14b8a6;
-    --danger: #ef4444;
+    --danger: #dc2626;
     --ok: #22c55e;
   }
   * { box-sizing: border-box; }
@@ -166,11 +279,9 @@ HTML_PAGE = r"""<!doctype html>
     gap: 12px; margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid var(--border);
   }
   .brand { display: flex; align-items: center; gap: 11px; }
-  .logo {
-    width: 40px; height: 40px; border-radius: 12px; flex: 0 0 40px;
-    background: linear-gradient(135deg, #2563eb, #0d9488);
-    display: grid; place-items: center; font-size: 20px; font-weight: 800; color: #fff;
-    box-shadow: 0 6px 18px rgba(37,99,235,.32);
+  .logo-img {
+    width: 40px; height: 40px; border-radius: 9px; flex: 0 0 40px; display: block;
+    box-shadow: 0 4px 14px rgba(0,0,0,.45);
   }
   .brand h1 { font-size: 19px; margin: 0; letter-spacing: -.01em; }
   .brand .sub { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
@@ -190,14 +301,12 @@ HTML_PAGE = r"""<!doctype html>
     border-radius: 11px; padding: 9px 13px; cursor: pointer; text-decoration: none;
     transition: background .15s, border-color .15s, transform .08s;
   }
-  .btn:hover { background: #223254; border-color: rgba(148,163,184,.35); }
+  .btn:hover { background: #23232a; border-color: rgba(255,255,255,.18); }
   .btn:active { transform: scale(.98); }
-  .btn.primary { background: var(--primary); border-color: #60a5fa; color: #fff; }
+  .btn.primary { background: var(--primary); border-color: #2563eb; color: #fff; }
   .btn.primary:hover { background: var(--primary-hover); }
-  .btn.teal { background: #0f766e; border-color: #14b8a6; color: #fff; }
-  .btn.teal:hover { background: #0d9488; }
-  .btn.danger { background: rgba(239,68,68,.12); border-color: rgba(239,68,68,.35); color: #fca5a5; }
-  .btn.danger:hover { background: rgba(239,68,68,.22); }
+  .btn.danger { background: rgba(220,38,38,.12); border-color: rgba(220,38,38,.3); color: #fca5a5; }
+  .btn.danger:hover { background: rgba(220,38,38,.22); }
   .btn.sm { font-size: 12.5px; padding: 7px 11px; border-radius: 9px; }
 
   .grid { display: grid; grid-template-columns: 1fr; gap: 16px; }
@@ -214,15 +323,14 @@ HTML_PAGE = r"""<!doctype html>
     justify-content: space-between; gap: 8px;
   }
 
-  /* Dropzone */
   .dropzone {
     display: flex; flex-direction: column; align-items: center; justify-content: center;
     text-align: center; gap: 6px; padding: 24px 16px; border-radius: 14px;
-    border: 2px dashed rgba(59,130,246,.55); background: rgba(37,99,235,.09);
+    border: 2px dashed rgba(255,255,255,.18); background: #141418;
     cursor: pointer; transition: all .16s ease;
   }
   .dropzone:hover, .dropzone.drag {
-    background: rgba(37,99,235,.18); border-color: #60a5fa; transform: translateY(-1px);
+    background: #1b1b22; border-color: rgba(255,255,255,.35); transform: translateY(-1px);
   }
   .dropzone .big { font-size: 16px; font-weight: 700; color: #fff; }
   .dropzone .hint { font-size: 12.5px; color: var(--muted); }
@@ -232,9 +340,8 @@ HTML_PAGE = r"""<!doctype html>
   .prog-wrap.show { display: block; }
   .prog-meta { display: flex; justify-content: space-between; font-size: 12.5px; color: var(--muted); margin-bottom: 6px; }
   .prog-bar { height: 9px; border-radius: 999px; background: var(--surface2); overflow: hidden; }
-  .prog-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #3b82f6, #14b8a6); transition: width .12s linear; }
+  .prog-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #1d4ed8, #3b82f6); transition: width .12s linear; }
 
-  /* Files list */
   .file-list { display: flex; flex-direction: column; gap: 9px; }
   .file-row {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
@@ -257,7 +364,6 @@ HTML_PAGE = r"""<!doctype html>
   .factions { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
   .empty { text-align: center; padding: 26px 12px; color: var(--muted); font-size: 14px; }
 
-  /* QR Card */
   .qr-card { text-align: center; }
   .qr-box {
     display: inline-block; background: #fff; padding: 10px; border-radius: 14px;
@@ -266,21 +372,21 @@ HTML_PAGE = r"""<!doctype html>
   .qr-box canvas { display: block; }
   .url-chip {
     display: block; font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-    font-size: 12.5px; color: #93c5fd; background: var(--surface2);
+    font-size: 12.5px; color: #e4e4e7; background: var(--surface2);
     border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px;
     word-break: break-all; margin-bottom: 8px; user-select: all;
   }
   .folder-info { font-size: 11.5px; color: var(--muted); margin-top: 10px; word-break: break-word; }
 
-  /* Quick notes */
-  .note-form { display: flex; gap: 8px; margin-bottom: 10px; }
+  .note-form { display: flex; gap: 8px; margin-bottom: 0; }
   .note-form input {
     flex: 1; min-width: 0; font: inherit; font-size: 14px; color: var(--text);
     background: var(--surface2); border: 1px solid var(--border); border-radius: 11px;
     padding: 10px 12px; outline: none;
   }
-  .note-form input:focus { border-color: var(--primary); }
+  .note-form input:focus { border-color: #3b82f6; }
   .note-list { display: flex; flex-direction: column; gap: 7px; }
+  .note-list:not(:empty) { margin-top: 10px; }
   .note-row {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
     background: var(--surface2); border: 1px solid var(--border); border-radius: 11px; padding: 9px 11px;
@@ -291,9 +397,9 @@ HTML_PAGE = r"""<!doctype html>
 
   .toast {
     position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%) translateY(90px);
-    background: #0f172a; color: #fff; border: 1px solid rgba(59,130,246,.45);
+    background: #141418; color: #fff; border: 1px solid rgba(255,255,255,.16);
     padding: 10px 18px; border-radius: 999px; font-size: 13.5px; font-weight: 600;
-    box-shadow: 0 12px 30px rgba(0,0,0,.5); transition: transform .2s ease; z-index: 50;
+    box-shadow: 0 12px 30px rgba(0,0,0,.6); transition: transform .2s ease; z-index: 50;
   }
   .toast.show { transform: translateX(-50%) translateY(0); }
   .hidden { display: none !important; }
@@ -303,17 +409,16 @@ HTML_PAGE = r"""<!doctype html>
 <div class="shell">
   <div class="topbar">
     <div class="brand">
-      <div class="logo">⇄</div>
+      <img class="logo-img" src="/icon.png" alt="HomeTransfer">
       <div>
         <h1>HomeTransfer</h1>
-        <div class="sub" id="subLine">PC ↔ Celular direto no Wi-Fi (qualidade original)</div>
+        <div class="sub">PC ↔ Celular direto no Wi-Fi (salvo em Downloads)</div>
       </div>
     </div>
     <div class="top-actions">
       <span class="pill"><span class="dot"></span><span id="countPill">0 arquivos</span></span>
-      <button class="btn sm hidden" id="openFolderBtn" type="button">📂 Abrir pasta no PC</button>
+      <button class="btn sm hidden" id="openFolderBtn" type="button">📂 Abrir Downloads</button>
       <button class="btn sm" id="toggleQrBtn" type="button">📱 QR Code</button>
-      <button class="btn sm danger hidden" id="stopServerBtn" type="button" title="Encerrar servidor em segundo plano">⏻</button>
     </div>
   </div>
 
@@ -322,7 +427,7 @@ HTML_PAGE = r"""<!doctype html>
       <div class="card">
         <label class="dropzone" id="dropzone" for="fileInput">
           <div class="big">＋ Enviar arquivos (Celular ↔ PC)</div>
-          <div class="hint">Toque para escolher ou arraste aqui · fotos, vídeos, PDFs, qualquer arquivo</div>
+          <div class="hint">Qualquer tipo de arquivo · vai direto pra pasta Downloads do PC</div>
         </label>
         <input id="fileInput" type="file" multiple>
         <div class="prog-wrap" id="progWrap">
@@ -335,7 +440,7 @@ HTML_PAGE = r"""<!doctype html>
         <h2>
           <span>Arquivos disponíveis</span>
           <span style="display:flex;gap:6px">
-            <a class="btn sm teal hidden" id="zipAllBtn" href="/download-all.zip">📦 Baixar tudo (.zip)</a>
+            <a class="btn sm primary hidden" id="zipAllBtn" href="/download-all.zip">📦 Baixar tudo (.zip)</a>
             <button class="btn sm" id="refreshBtn" type="button">↻</button>
           </span>
         </h2>
@@ -359,7 +464,7 @@ HTML_PAGE = r"""<!doctype html>
       <div class="qr-box"><canvas id="qrCanvas" width="198" height="198"></canvas></div>
       <div class="url-chip" id="urlChip">Detectando endereço…</div>
       <button class="btn primary sm" id="copyUrlBtn" type="button" style="width:100%">Copiar endereço</button>
-      <div class="folder-info" id="folderInfo">Pasta: Downloads\Transferir-Celular</div>
+      <div class="folder-info" id="folderInfo">Downloads</div>
     </div>
   </div>
 </div>
@@ -400,7 +505,6 @@ HTML_PAGE = r"""<!doctype html>
     return '';
   }
 
-  // Built-in pure JS QR encoder (Versions 1..5, ECC Level M)
   function drawQr(canvas, text) {
     var VER = [null,[16,10,1,16,0,0,[]],[28,16,1,28,0,0,[6,18]],[44,26,1,44,0,0,[6,22]],[64,18,2,32,0,0,[6,26]],[86,24,2,43,0,0,[6,30]]];
     var EXP = new Array(512), LOG = new Array(256), x = 1, i, j;
@@ -504,7 +608,7 @@ HTML_PAGE = r"""<!doctype html>
     canvas.width = real; canvas.height = real;
     var ctx = canvas.getContext('2d');
     ctx.fillStyle = '#FFFFFF'; ctx.fillRect(0, 0, real, real);
-    ctx.fillStyle = '#0A0F1A';
+    ctx.fillStyle = '#09090B';
     for (i = 0; i < n; i++) for (j = 0; j < n; j++) if (best[i][j]) ctx.fillRect((j+quiet)*cell, (i+quiet)*cell, cell, cell);
   }
 
@@ -513,17 +617,16 @@ HTML_PAGE = r"""<!doctype html>
     $('countPill').textContent = files.length + (files.length === 1 ? ' arquivo' : ' arquivos');
     $('zipAllBtn').classList.toggle('hidden', files.length < 2);
     $('openFolderBtn').classList.toggle('hidden', !state.isLocalPc);
-    $('stopServerBtn').classList.toggle('hidden', !state.isLocalPc);
     $('urlChip').textContent = state.url;
     $('folderInfo').textContent = 'Pasta no PC: ' + (state.folder || '');
     drawQr($('qrCanvas'), state.url);
 
     const fl = $('fileList');
     if (!files.length) {
-      fl.innerHTML = '<div class="empty">Nenhum arquivo ainda. Envie do celular ou arraste do PC aqui em cima!</div>';
+      fl.innerHTML = '<div class="empty">Nenhum arquivo ainda. Envie do celular ou anexe pelo app no PC!</div>';
     } else {
       fl.innerHTML = files.map(f => {
-        const enc = encodeURIComponent(f.name);
+        const fid = encodeURIComponent(f.id);
         const cls = badgeClass(f.ext);
         const tag = (f.ext || 'ARQ').slice(0, 4);
         return `<div class="file-row">
@@ -535,14 +638,14 @@ HTML_PAGE = r"""<!doctype html>
             </div>
           </div>
           <div class="factions">
-            <a class="btn sm primary" href="/download/${enc}">⬇ Baixar</a>
-            <a class="btn sm" href="/view/${enc}" target="_blank" title="Abrir no navegador">👁</a>
-            <button class="btn sm danger" type="button" data-del="${esc(f.name)}" title="Apagar">🗑</button>
+            <a class="btn sm primary" href="/download/${fid}">⬇ Baixar</a>
+            <a class="btn sm" href="/view/${fid}" target="_blank" title="Abrir no navegador">👁</a>
+            <button class="btn sm danger" type="button" data-del="${esc(f.id)}" data-name="${esc(f.name)}" title="Remover da lista">🗑</button>
           </div>
         </div>`;
       }).join('');
       fl.querySelectorAll('[data-del]').forEach(btn => {
-        btn.addEventListener('click', () => deleteFile(btn.dataset.del));
+        btn.addEventListener('click', () => deleteFile(btn.dataset.del, btn.dataset.name));
       });
     }
 
@@ -621,19 +724,19 @@ HTML_PAGE = r"""<!doctype html>
     $('progWrap').classList.remove('show');
     $('fileInput').value = '';
     if (ok) {
-      notify(ok === 1 ? 'Arquivo enviado!' : `${ok} arquivos enviados!`);
+      notify(ok === 1 ? 'Enviado direto para Downloads!' : `${ok} arquivos enviados para Downloads!`);
       await refresh(true);
     }
   }
 
-  async function deleteFile(name) {
-    if (!confirm(`Apagar "${name}" da pasta compartilhada?`)) return;
-    const r = await fetch('/api/file/' + encodeURIComponent(name), {
+  async function deleteFile(id, name) {
+    if (!confirm(`Remover "${name}" da lista?`)) return;
+    const r = await fetch('/api/file/' + encodeURIComponent(id), {
       method: 'DELETE',
       headers: { 'X-Local-App': '1' },
     });
-    if (r.ok) { notify('Arquivo apagado'); refresh(true); }
-    else notify('Não foi possível apagar');
+    if (r.ok) { notify('Removido da lista'); refresh(true); }
+    else notify('Não foi possível remover');
   }
 
   async function deleteNote(id) {
@@ -653,7 +756,6 @@ HTML_PAGE = r"""<!doctype html>
     document.body.removeChild(ta);
   }
 
-  // Events
   $('fileInput').addEventListener('change', e => handleFiles(e.target.files));
   const dz = $('dropzone');
   ['dragenter', 'dragover'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.add('drag'); }));
@@ -663,7 +765,6 @@ HTML_PAGE = r"""<!doctype html>
   $('refreshBtn').addEventListener('click', () => { refresh(true); notify('Lista atualizada'); });
   $('copyUrlBtn').addEventListener('click', () => copyText(state.url));
 
-  // Hide QR by default on narrow phone screens (keep visible on PC)
   let qrVisible = window.innerWidth >= 780;
   function syncQr() {
     $('qrCard').classList.toggle('hidden', !qrVisible);
@@ -674,14 +775,7 @@ HTML_PAGE = r"""<!doctype html>
 
   $('openFolderBtn').addEventListener('click', async () => {
     const r = await fetch('/api/open-folder', { method: 'POST', headers: { 'X-Local-App': '1' } });
-    if (r.ok) notify('Pasta aberta no Windows!');
-  });
-
-  $('stopServerBtn').addEventListener('click', async () => {
-    if (!confirm('Desligar o servidor de transferência? (Basta clicar no ícone da área de trabalho para abrir de novo.)')) return;
-    await fetch('/api/shutdown', { method: 'POST', headers: { 'X-Local-App': '1' } }).catch(() => {});
-    notify('Servidor encerrado');
-    setTimeout(() => window.close(), 600);
+    if (r.ok) notify('Pasta Downloads aberta!');
   });
 
   $('noteForm').addEventListener('submit', async e => {
@@ -708,6 +802,15 @@ HTML_PAGE = r"""<!doctype html>
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def server_bind(self):
+        # Skip slow reverse-DNS socket.getfqdn() lookup that freezes Windows for ~1.5s
+        socket.socket  # ensure module bound
+        from socketserver import TCPServer
+        TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host or "localhost"
+        self.server_port = port
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -768,39 +871,60 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
             return
 
+        if path == "/icon.png":
+            p = resource_path("hometransfer.png")
+            if not p.exists():
+                self._send_text(404, "Icone ausente")
+                return
+            data = p.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
         if path == "/api/ping":
             self._send_json(200, {
                 "ok": True,
                 "app": "HomeTransfer",
                 "url": base_url,
-                "folder": str(SHARE_DIR),
+                "folder": str(DOWNLOADS_DIR),
             })
             return
 
         if path == "/api/files":
-            with LOCK:
-                notes_copy = list(NOTES)
             self._send_json(200, {
                 "ok": True,
                 "url": base_url,
-                "folder": str(SHARE_DIR),
+                "folder": str(DOWNLOADS_DIR),
                 "isLocalPc": is_local_pc(self.client_address[0], lan_ip),
                 "files": list_shared_files(),
-                "notes": notes_copy,
+                "notes": get_notes(),
             })
             return
 
         if path == "/download-all.zip":
-            tmp_zip = SHARE_DIR / f".bundle-{uuid.uuid4().hex[:8]}.uploading.part"
+            tmp_zip = STATE_DIR / f".bundle-{uuid.uuid4().hex[:8]}.zip"
             try:
+                used = set()
                 with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as zf:
-                    for p in SHARE_DIR.iterdir():
-                        if p.is_file() and not p.name.endswith(".uploading.part"):
-                            zf.write(p, arcname=p.name)
+                    for item in list_shared_files():
+                        p = pathlib.Path(item["path"])
+                        if not p.is_file():
+                            continue
+                        arc = p.name
+                        idx = 2
+                        while arc in used:
+                            arc = f"{p.stem} ({idx}){p.suffix}"
+                            idx += 1
+                        used.add(arc)
+                        zf.write(p, arcname=arc)
                 sz = tmp_zip.stat().st_size
                 self.send_response(200)
                 self.send_header("Content-Type", "application/zip")
-                self.send_header("Content-Disposition", 'attachment; filename="Arquivos-Transferidos.zip"')
+                self.send_header("Content-Disposition", 'attachment; filename="HomeTransfer-Arquivos.zip"')
                 self.send_header("Content-Length", str(sz))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
@@ -818,10 +942,14 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/download/") or path.startswith("/view/"):
-            mode, _, raw_name = path.lstrip("/").partition("/")
-            fname = urllib.parse.unquote(raw_name)
-            target = safe_resolve(fname)
-            if not target or not target.exists() or not target.is_file():
+            mode, _, raw_id = path.lstrip("/").partition("/")
+            fid = urllib.parse.unquote(raw_id)
+            entry = get_entry_by_id(fid)
+            if not entry:
+                self._send_text(404, "Arquivo não encontrado.")
+                return
+            target = pathlib.Path(entry["path"])
+            if not target.exists() or not target.is_file():
                 self._send_text(404, "Arquivo não encontrado.")
                 return
             ctype, _ = mimetypes.guess_type(target.name)
@@ -866,7 +994,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_text(413, "Tamanho de arquivo inválido ou acima de 4 GB.")
                 return
             fname = sanitize_filename(self.headers.get("X-Filename", ""))
-            part = SHARE_DIR / f".{uuid.uuid4().hex[:10]}.uploading.part"
+            part = STATE_DIR / f".{uuid.uuid4().hex[:10]}.uploading.part"
             remaining = length
             try:
                 with open(part, "wb") as out:
@@ -877,9 +1005,10 @@ class Handler(BaseHTTPRequestHandler):
                         out.write(chunk)
                         remaining -= len(chunk)
                 with LOCK:
-                    dest = unique_path(fname)
+                    dest = unique_download_path(fname)
                     shutil.move(str(part), str(dest))
-                self._send_json(200, {"ok": True, "name": dest.name, "size": length})
+                entry = register_file(dest, source="phone")
+                self._send_json(200, {"ok": True, "id": entry["id"], "name": dest.name, "size": length})
             except Exception as exc:
                 try:
                     part.unlink(missing_ok=True)
@@ -892,18 +1021,10 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 length = min(int(self.headers.get("Content-Length", "0")), 32768)
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
-                txt = str(body.get("text", "")).strip()
-                if not txt:
+                entry = add_note(body.get("text", ""))
+                if not entry:
                     self._send_text(400, "Texto vazio.")
                     return
-                entry = {
-                    "id": uuid.uuid4().hex[:8],
-                    "text": txt[:4000],
-                    "at": datetime.datetime.now().strftime("%H:%M"),
-                }
-                with LOCK:
-                    NOTES.insert(0, entry)
-                    del NOTES[12:]
                 self._send_json(200, {"ok": True, "note": entry})
             except Exception as exc:
                 self._send_text(400, str(exc))
@@ -914,7 +1035,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_text(403, "Somente no PC.")
                 return
             try:
-                os.startfile(str(SHARE_DIR))
+                os.startfile(str(DOWNLOADS_DIR))
                 self._send_json(200, {"ok": True})
             except Exception as exc:
                 self._send_text(500, str(exc))
@@ -925,7 +1046,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_text(403, "Somente no PC.")
                 return
             self._send_json(200, {"ok": True})
-            if SERVER_REF:
+            if SHUTDOWN_HOOK:
+                threading.Thread(target=SHUTDOWN_HOOK, daemon=True).start()
+            elif SERVER_REF:
                 threading.Thread(target=SERVER_REF.shutdown, daemon=True).start()
             return
 
@@ -937,26 +1060,107 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
 
         if path.startswith("/api/file/"):
-            fname = urllib.parse.unquote(path[len("/api/file/"):])
-            target = safe_resolve(fname)
-            if not target or not target.exists():
+            fid = urllib.parse.unquote(path[len("/api/file/"):])
+            if not unregister_file(fid, delete_from_disk=False):
                 self._send_text(404, "Arquivo não encontrado.")
                 return
-            try:
-                target.unlink()
-                self._send_json(200, {"ok": True})
-            except Exception as exc:
-                self._send_text(500, str(exc))
+            self._send_json(200, {"ok": True})
             return
 
         if path.startswith("/api/note/"):
             nid = path[len("/api/note/"):]
-            with LOCK:
-                NOTES[:] = [n for n in NOTES if n["id"] != nid]
+            delete_note(nid)
             self._send_json(200, {"ok": True})
             return
 
         self._send_text(404, "Rota não encontrada.")
+
+
+class EmbeddedServer:
+    """In-process controller to start, stop, and restart the HTTP server cleanly."""
+
+    def __init__(self, port: int = PORT):
+        self.port = port
+        self._lock = threading.Lock()
+        self._httpd = None
+        self._thread = None
+        self._running = False
+        self.on_state_change = None
+
+    @property
+    def running(self) -> bool:
+        return self._running
+
+    def url(self) -> str:
+        return f"http://{detect_lan_ip()}:{self.port}/"
+
+    def start(self):
+        global SERVER_REF, SHUTDOWN_HOOK
+        with self._lock:
+            if self._running:
+                return True, self.url()
+            try:
+                httpd = ReusableThreadingHTTPServer(("0.0.0.0", self.port), Handler)
+            except OSError as exc:
+                return False, f"Porta {self.port} ocupada ou bloqueada: {exc}"
+            self._httpd = httpd
+            self._running = True
+            SERVER_REF = httpd
+            SHUTDOWN_HOOK = self.stop
+            url_str = self.url()
+
+            def _serve():
+                try:
+                    httpd.serve_forever(poll_interval=0.25)
+                finally:
+                    try:
+                        httpd.server_close()
+                    except Exception:
+                        pass
+                    with self._lock:
+                        if self._httpd is httpd:
+                            self._httpd = None
+                            self._running = False
+                    if self.on_state_change:
+                        try:
+                            self.on_state_change(False)
+                        except Exception:
+                            pass
+
+            self._thread = threading.Thread(target=_serve, name="HomeTransferHTTP", daemon=True)
+            self._thread.start()
+        if self.on_state_change:
+            try:
+                self.on_state_change(True)
+            except Exception:
+                pass
+        return True, url_str
+
+    def stop(self):
+        global SERVER_REF
+        with self._lock:
+            httpd = self._httpd
+            th = self._thread
+            self._httpd = None
+            self._running = False
+            if SERVER_REF is httpd:
+                SERVER_REF = None
+        if httpd is not None:
+            try:
+                httpd.shutdown()
+            except Exception:
+                pass
+            try:
+                httpd.server_close()
+            except Exception:
+                pass
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=2.0)
+        if self.on_state_change:
+            try:
+                self.on_state_change(False)
+            except Exception:
+                pass
 
 
 def main():
@@ -964,7 +1168,7 @@ def main():
     lan_ip = detect_lan_ip()
     srv = ReusableThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     SERVER_REF = srv
-    print(f"HomeTransfer rodando em http://{lan_ip}:{PORT}/ (Pasta: {SHARE_DIR})", flush=True)
+    print(f"HomeTransfer rodando em http://{lan_ip}:{PORT}/ (Downloads: {DOWNLOADS_DIR})", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

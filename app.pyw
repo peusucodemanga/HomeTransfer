@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """
-HomeTransfer — Aplicativo Nativo Desktop (PC <-> Celular)
-Abre uma janela nativa do Windows (sem navegador) com:
+HomeTransfer — Aplicativo Desktop Independente (PC <-> Celular)
+Roda o app nativo Windows e o servidor Wi-Fi local no mesmo processo (funciona em um único .exe):
 - Anexar qualquer tipo de arquivo (PDF, foto, vídeo, ZIP, APK, EXE, etc.)
-- Lista em tempo real dos arquivos recebidos do celular e enviados do PC
+- Arquivos recebidos do celular vão direto para a pasta Downloads
 - QR Code nativo para abrir o link local no celular
+- Botão único assíncrono (Ligar servidor -> Ligando servidor… -> Desligar servidor) sem travar
 - Envio rápido de links/textos entre PC e celular
-- Controle do servidor local Wi-Fi
 """
 import ctypes
-import datetime
-import json
 import os
 import pathlib
+import queue
 import shutil
 import subprocess
 import sys
@@ -20,25 +19,26 @@ import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-import urllib.parse
-import urllib.request
 import webbrowser
 
-PORT = int(os.environ.get("TRANSFER_PORT", "8766"))
-APP_DIR = pathlib.Path(__file__).resolve().parent
-SERVER_PY = APP_DIR / "server.py"
-ICON_PATH = APP_DIR / "transferir.ico"
-SHARE_DIR = pathlib.Path(os.environ.get("TRANSFER_DIR") or (pathlib.Path.home() / "Downloads" / "Transferir-Celular"))
-SHARE_DIR.mkdir(parents=True, exist_ok=True)
+import server as ht_server
+
+PORT = ht_server.PORT
+DOWNLOADS_DIR = ht_server.DOWNLOADS_DIR
+DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def find_python_exe() -> str:
-    cur = pathlib.Path(sys.executable)
-    if cur.name.lower() == "pythonw.exe":
-        sib = cur.with_name("python.exe")
-        if sib.exists():
-            return str(sib)
-    return str(cur)
+def resource_path(filename: str) -> pathlib.Path:
+    base = pathlib.Path(getattr(sys, "_MEIPASS", pathlib.Path(__file__).resolve().parent))
+    p = base / filename
+    if p.exists():
+        return p
+    return pathlib.Path(__file__).resolve().parent / filename
+
+
+ICON_PATH = resource_path("hometransfer.ico")
+ICON_PNG_PATH = resource_path("hometransfer.png")
+ICON_BADGE_PATH = resource_path("hometransfer-40.png")
 
 # ── Pure-Python ISO/IEC 18004 QR Code Encoder (Versions 1..5, ECC Level M) ──
 _QR_VER = [
@@ -271,54 +271,6 @@ def qr_matrix(text: str):
     return best
 
 
-# ── Server helpers ──
-def ping_server():
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/api/ping", timeout=1.2) as r:
-            if r.status == 200:
-                return json.loads(r.read().decode("utf-8"))
-    except Exception:
-        return None
-    return None
-
-
-def start_server_bg():
-    info = ping_server()
-    if info and info.get("ok"):
-        return info
-    flags = (0x08000000 | 0x00000200) if os.name == "nt" else 0  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
-    exe = find_python_exe()
-    log_file = open(APP_DIR / "server.log", "a", encoding="utf-8")
-    subprocess.Popen(
-        [exe, str(SERVER_PY)],
-        cwd=str(APP_DIR),
-        stdin=subprocess.DEVNULL,
-        stdout=log_file,
-        stderr=log_file,
-        creationflags=flags,
-        close_fds=True,
-    )
-    for _ in range(30):
-        time.sleep(0.15)
-        info = ping_server()
-        if info and info.get("ok"):
-            return info
-    return {"ok": False, "url": f"http://127.0.0.1:{PORT}/"}
-
-
-def stop_server_bg():
-    try:
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{PORT}/api/shutdown",
-            method="POST",
-            headers={"X-Local-App": "1"},
-        )
-        urllib.request.urlopen(req, timeout=2)
-        return True
-    except Exception:
-        return False
-
-
 def fmt_size(b: int) -> str:
     if b < 1024:
         return f"{b} B"
@@ -329,78 +281,119 @@ def fmt_size(b: int) -> str:
     return f"{b / (1024 * 1024 * 1024):.2f} GB"
 
 
-def unique_dest(name: str) -> pathlib.Path:
-    base = SHARE_DIR / name
-    if not base.exists():
-        return base
-    stem, suf = base.stem, base.suffix
-    idx = 2
-    while True:
-        cand = SHARE_DIR / f"{stem} ({idx}){suf}"
-        if not cand.exists():
-            return cand
-        idx += 1
+# ── Ultra-Dark Obsidian / Carbon Palette ──
+BG = "#070709"
+CARD = "#0F0F12"
+CARD2 = "#17171C"
+CARD2_H = "#22222A"
+BORDER = "#24242C"
+FG = "#F4F4F5"
+MUTED = "#A1A1AA"
+SUBTLE = "#6B6B76"
+BLUE = "#1D4ED8"
+BLUE_H = "#2563EB"
+GREEN = "#166534"
+GREEN_H = "#15803D"
+RED = "#991B1B"
+RED_H = "#B91C1C"
+BUSY_BG = "#26262E"
+DANGER_BG = "#1E1012"
+DANGER_H = "#33161B"
 
 
-# ── Native Windows Desktop App ──
-BG = "#0B1120"
-CARD = "#121B2F"
-CARD2 = "#19253F"
-BORDER = "#24324D"
-FG = "#F1F5F9"
-MUTED = "#94A3B8"
-BLUE = "#2563EB"
-BLUE_H = "#3B82F6"
-TEAL = "#0F766E"
-TEAL_H = "#14B8A6"
-RED = "#B91C1C"
-RED_H = "#DC2626"
-OK = "#22C55E"
-
-
-class TransferApp(tk.Tk):
+class HomeTransferApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("HomeTransfer · PC ↔ Celular")
         self.configure(bg=BG)
-        self.geometry("1040x700")
-        self.minsize(860, 580)
+        self.geometry("1040x680")
+        self.minsize(860, 560)
 
-        # Windows taskbar grouping & dark titlebar
+        self._icon_img = None
+        self._badge_img = None
         self._apply_windows_polish()
 
+        self._ui_q = queue.Queue()
+        self.srv = ht_server.EmbeddedServer(port=PORT)
+        self.srv.on_state_change = lambda running: self._ui_q.put(lambda r=running: self._on_srv_callback(r))
         self.server_url = f"http://127.0.0.1:{PORT}/"
-        self.server_online = False
         self.last_sig = None
-        self.notes_data = []
-        self.keep_alive_var = tk.BooleanVar(value=True)
+        self._items_by_iid = {}
+        self._notes_packed = False
+        self._server_busy = False
 
         self._setup_styles()
         self._build_ui()
         self._refresh_files(force=True)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        # Start server in background thread so window opens instantaneously
-        self._set_status("Iniciando servidor local na rede Wi-Fi…")
-        threading.Thread(target=self._boot_server, daemon=True).start()
-        self.after(200, self._poll_loop)
+        self.after(40, self._drain_ui_queue)
+        self.after(60, self._apply_win32_icon)
+        # Start embedded server asynchronously (zero UI freeze!)
+        self.after(30, self._start_server)
+        self.after(1500, self._poll_loop)
 
-    def _apply_windows_polish(self):
-        try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("TransferirArquivos.DesktopApp.1")
-        except Exception:
-            pass
-        if ICON_PATH.exists():
+    def _drain_ui_queue(self):
+        while True:
             try:
-                self.iconbitmap(str(ICON_PATH))
+                fn = self._ui_q.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
             except Exception:
                 pass
+        self.after(40, self._drain_ui_queue)
+
+    def _apply_windows_polish(self):
+        if os.name == "nt":
+            try:
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("HomeTransfer.DesktopApp.3")
+            except Exception:
+                pass
+        if ICON_PNG_PATH.exists():
+            try:
+                self._icon_img = tk.PhotoImage(file=str(ICON_PNG_PATH))
+                self.iconphoto(True, self._icon_img)
+            except Exception:
+                pass
+        if ICON_BADGE_PATH.exists():
+            try:
+                self._badge_img = tk.PhotoImage(file=str(ICON_BADGE_PATH))
+            except Exception:
+                pass
+        if ICON_PATH.exists():
+            try:
+                self.iconbitmap(default=str(ICON_PATH))
+            except Exception:
+                try:
+                    self.iconbitmap(str(ICON_PATH))
+                except Exception:
+                    pass
         self.update_idletasks()
+        if os.name == "nt":
+            try:
+                hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+                val = ctypes.c_int(1)
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
+            except Exception:
+                pass
+
+    def _apply_win32_icon(self):
+        if os.name != "nt" or not ICON_PATH.exists():
+            return
         try:
-            hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
-            val = ctypes.c_int(1)
-            # DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win11 / Win10 20H1+)
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetParent(self.winfo_id()) or self.winfo_id()
+            IMAGE_ICON = 1
+            LR_LOADFROMFILE = 0x0010
+            WM_SETICON = 0x0080
+            h_big = user32.LoadImageW(None, str(ICON_PATH), IMAGE_ICON, 48, 48, LR_LOADFROMFILE)
+            h_small = user32.LoadImageW(None, str(ICON_PATH), IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+            if h_big:
+                user32.SendMessageW(hwnd, WM_SETICON, 1, h_big)
+            if h_small:
+                user32.SendMessageW(hwnd, WM_SETICON, 0, h_small)
         except Exception:
             pass
 
@@ -410,12 +403,14 @@ class TransferApp(tk.Tk):
             st.theme_use("clam")
         except Exception:
             pass
+        st.layout("Dark.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
         st.configure(
             "Dark.Treeview",
             background=CARD2,
             foreground=FG,
             fieldbackground=CARD2,
             borderwidth=0,
+            relief="flat",
             rowheight=34,
             font=("Segoe UI", 10),
         )
@@ -429,27 +424,23 @@ class TransferApp(tk.Tk):
         )
         st.map(
             "Dark.Treeview",
-            background=[("selected", "#1E3A8A")],
+            background=[("selected", "#272738")],
             foreground=[("selected", "#FFFFFF")],
         )
         st.map("Dark.Treeview.Heading", background=[("active", CARD2)])
         st.configure(
             "Dark.Vertical.TScrollbar",
-            background=CARD2,
+            background="#26262E",
+            darkcolor="#26262E",
+            lightcolor="#26262E",
             troughcolor=CARD,
             bordercolor=CARD,
             arrowcolor=MUTED,
+            relief="flat",
         )
-        st.configure(
-            "Blue.Horizontal.TProgressbar",
-            troughcolor=CARD2,
-            background=BLUE_H,
-            bordercolor=CARD2,
-            lightcolor=BLUE_H,
-            darkcolor=BLUE,
-        )
+        st.map("Dark.Vertical.TScrollbar", background=[("active", "#3A3A46")])
 
-    def _mk_btn(self, parent, text, cmd, bg=CARD2, hover="#25365A", fg=FG, padx=14, pady=8, font=("Segoe UI Semibold", 10)):
+    def _mk_btn(self, parent, text, cmd, bg=CARD2, hover=CARD2_H, fg=FG, padx=14, pady=8, font=("Segoe UI Semibold", 10)):
         b = tk.Button(
             parent,
             text=text,
@@ -458,6 +449,7 @@ class TransferApp(tk.Tk):
             fg=fg,
             activebackground=hover,
             activeforeground="#FFFFFF",
+            disabledforeground="#A1A1AA",
             relief="flat",
             bd=0,
             cursor="hand2",
@@ -465,9 +457,23 @@ class TransferApp(tk.Tk):
             pady=pady,
             font=font,
         )
-        b.bind("<Enter>", lambda _e: b.configure(bg=hover))
-        b.bind("<Leave>", lambda _e: b.configure(bg=bg))
+        b._base_bg = bg
+        b._hover_bg = hover
+        b.bind("<Enter>", lambda _e: b.configure(bg=b._hover_bg) if str(b["state"]) != "disabled" else None)
+        b.bind("<Leave>", lambda _e: b.configure(bg=b._base_bg) if str(b["state"]) != "disabled" else None)
         return b
+
+    def _style_btn(self, btn, text: str, bg: str, hover: str, fg: str = "#FFFFFF", enabled: bool = True):
+        btn._base_bg = bg
+        btn._hover_bg = hover
+        btn.configure(
+            text=text,
+            bg=bg,
+            fg=fg,
+            activebackground=hover,
+            state="normal" if enabled else "disabled",
+            cursor="hand2" if enabled else "arrow",
+        )
 
     def _build_ui(self):
         # ── Top Header ──
@@ -476,10 +482,13 @@ class TransferApp(tk.Tk):
 
         brand = tk.Frame(top, bg=BG)
         brand.pack(side="left")
-        badge = tk.Label(
-            brand, text="⇄", bg=BLUE, fg="#FFFFFF", font=("Segoe UI Bold", 16), width=2, height=1, padx=6, pady=2
-        )
-        badge.pack(side="left", padx=(0, 12))
+        # Exact same icon image everywhere (transferir-40.png)
+        if self._badge_img is not None:
+            tk.Label(brand, image=self._badge_img, bg=BG, bd=0).pack(side="left", padx=(0, 12))
+        else:
+            tk.Label(
+                brand, text="⇄", bg="#FFFFFF", fg="#09090B", font=("Segoe UI Bold", 16), width=2, height=1, padx=6, pady=2
+            ).pack(side="left", padx=(0, 12))
         titles = tk.Frame(brand, bg=BG)
         titles.pack(side="left")
         tk.Label(titles, text="HomeTransfer", bg=BG, fg=FG, font=("Segoe UI Semibold", 15)).pack(anchor="w")
@@ -491,26 +500,38 @@ class TransferApp(tk.Tk):
             font=("Segoe UI", 9),
         ).pack(anchor="w")
 
+        # Status pill + ONE smooth async toggle button
         right_top = tk.Frame(top, bg=BG)
         right_top.pack(side="right")
+
         self.pill_lbl = tk.Label(
             right_top,
-            text="● Conectando…",
-            bg="#142921",
-            fg="#86EFAC",
+            text="● Ligando servidor…",
+            bg="#261E0F",
+            fg="#FCD34D",
             font=("Segoe UI Semibold", 9),
             padx=12,
             pady=6,
         )
         self.pill_lbl.pack(side="left", padx=(0, 8))
-        self.srv_toggle_btn = self._mk_btn(
-            right_top, "⏻ Parar site", self._toggle_server, bg="#2A161D", hover="#451C28", fg="#FCA5A5", padx=12, pady=6, font=("Segoe UI Semibold", 9)
+
+        self.toggle_srv_btn = self._mk_btn(
+            right_top,
+            "⏳ Ligando servidor…",
+            self._toggle_server,
+            bg=BUSY_BG,
+            hover=BUSY_BG,
+            fg=MUTED,
+            padx=14,
+            pady=6,
+            font=("Segoe UI Semibold", 9),
         )
-        self.srv_toggle_btn.pack(side="left")
+        self.toggle_srv_btn.configure(state="disabled", cursor="arrow")
+        self.toggle_srv_btn.pack(side="left")
 
         tk.Frame(self, bg=BORDER, height=1).pack(fill="x", padx=20)
 
-        # ── Main Content (Left: Files + Notes, Right: QR Code + Link) ──
+        # ── Main Content ──
         body = tk.Frame(self, bg=BG, padx=20, pady=16)
         body.pack(fill="both", expand=True)
         body.columnconfigure(0, weight=1)
@@ -532,14 +553,8 @@ class TransferApp(tk.Tk):
         self._mk_btn(
             btn_row, "＋ Anexar arquivos (qualquer tipo)", self._attach_files, bg=BLUE, hover=BLUE_H, fg="#FFFFFF", padx=16, pady=9
         ).pack(side="left", padx=(0, 8))
-        self._mk_btn(btn_row, "📂 Abrir pasta", self._open_folder, padx=12, pady=9).pack(side="left", padx=(0, 8))
+        self._mk_btn(btn_row, "📂 Abrir Downloads", self._open_folder, padx=12, pady=9).pack(side="left", padx=(0, 8))
         self._mk_btn(btn_row, "↻ Atualizar", lambda: self._refresh_files(force=True), padx=12, pady=9).pack(side="left")
-
-        self.prog_frame = tk.Frame(act_card, bg=CARD)
-        self.prog_lbl = tk.Label(self.prog_frame, text="", bg=CARD, fg=MUTED, font=("Segoe UI", 9))
-        self.prog_lbl.pack(anchor="w", pady=(8, 3))
-        self.prog_bar = ttk.Progressbar(self.prog_frame, style="Blue.Horizontal.TProgressbar", mode="determinate", maximum=100)
-        self.prog_bar.pack(fill="x")
 
         # Files list card
         files_card = tk.Frame(left, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=14, pady=12)
@@ -551,9 +566,9 @@ class TransferApp(tk.Tk):
         hdr.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         self.files_title = tk.Label(hdr, text="Arquivos disponíveis (0)", bg=CARD, fg=FG, font=("Segoe UI Semibold", 11))
         self.files_title.pack(side="left")
-        tk.Label(hdr, text="Duplo clique para abrir", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="right")
+        tk.Label(hdr, text="Duplo clique para abrir", bg=CARD, fg=SUBTLE, font=("Segoe UI", 9)).pack(side="right")
 
-        tree_wrap = tk.Frame(files_card, bg=CARD2)
+        tree_wrap = tk.Frame(files_card, bg=CARD2, highlightbackground=BORDER, highlightthickness=1)
         tree_wrap.grid(row=1, column=0, sticky="nsew")
         tree_wrap.rowconfigure(0, weight=1)
         tree_wrap.columnconfigure(0, weight=1)
@@ -568,7 +583,7 @@ class TransferApp(tk.Tk):
         self.tree.heading("name", text="Arquivo", anchor="w")
         self.tree.heading("ext", text="Tipo", anchor="center")
         self.tree.heading("size", text="Tamanho", anchor="e")
-        self.tree.heading("date", text="Recebido em", anchor="center")
+        self.tree.heading("date", text="Data", anchor="center")
         self.tree.column("name", width=330, anchor="w", stretch=True)
         self.tree.column("ext", width=70, anchor="center", stretch=False)
         self.tree.column("size", width=95, anchor="e", stretch=False)
@@ -580,20 +595,20 @@ class TransferApp(tk.Tk):
         sb.grid(row=0, column=1, sticky="ns")
         self.tree.bind("<Double-1>", lambda _e: self._open_selected())
 
-        # File action bar
+        # File action bar (Salvar cópia como… in BLUE!)
         fbar = tk.Frame(files_card, bg=CARD)
         fbar.grid(row=2, column=0, sticky="ew", pady=(10, 0))
         self._mk_btn(fbar, "Abrir", self._open_selected, padx=12, pady=6, font=("Segoe UI Semibold", 9)).pack(side="left", padx=(0, 6))
-        self._mk_btn(fbar, "Salvar cópia como…", self._save_copy_selected, bg=TEAL, hover=TEAL_H, fg="#FFFFFF", padx=12, pady=6, font=("Segoe UI Semibold", 9)).pack(side="left", padx=(0, 6))
+        self._mk_btn(fbar, "Salvar cópia como…", self._save_copy_selected, bg=BLUE, hover=BLUE_H, fg="#FFFFFF", padx=12, pady=6, font=("Segoe UI Semibold", 9)).pack(side="left", padx=(0, 6))
         self._mk_btn(fbar, "Mostrar na pasta", self._reveal_selected, padx=12, pady=6, font=("Segoe UI Semibold", 9)).pack(side="left", padx=(0, 6))
-        self._mk_btn(fbar, "Apagar", self._delete_selected, bg="#2A161D", hover="#451C28", fg="#FCA5A5", padx=12, pady=6, font=("Segoe UI Semibold", 9)).pack(side="right")
+        self._mk_btn(fbar, "Remover", self._delete_selected, bg=DANGER_BG, hover=DANGER_H, fg="#FCA5A5", padx=12, pady=6, font=("Segoe UI Semibold", 9)).pack(side="right")
 
-        # Quick notes/links card
-        note_card = tk.Frame(left, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=14, pady=12)
-        note_card.grid(row=2, column=0, sticky="ew")
-        tk.Label(note_card, text="Texto / Link rápido (PC ↔ Celular)", bg=CARD, fg=FG, font=("Segoe UI Semibold", 10)).pack(anchor="w", pady=(0, 8))
+        # Quick notes/links card (auto-collapses to 0 extra gap when empty!)
+        self.note_card = tk.Frame(left, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=14, pady=12)
+        self.note_card.grid(row=2, column=0, sticky="ew")
+        tk.Label(self.note_card, text="Texto / Link rápido (PC ↔ Celular)", bg=CARD, fg=FG, font=("Segoe UI Semibold", 10)).pack(anchor="w", pady=(0, 8))
 
-        nrow = tk.Frame(note_card, bg=CARD)
+        nrow = tk.Frame(self.note_card, bg=CARD)
         nrow.pack(fill="x")
         self.note_entry = tk.Entry(
             nrow, bg=CARD2, fg=FG, insertbackground=FG, relief="flat", bd=0, font=("Segoe UI", 10)
@@ -602,11 +617,10 @@ class TransferApp(tk.Tk):
         self.note_entry.bind("<Return>", lambda _e: self._send_note())
         self._mk_btn(nrow, "Enviar", self._send_note, bg=BLUE, hover=BLUE_H, fg="#FFFFFF", padx=14, pady=6, font=("Segoe UI Semibold", 9)).pack(side="left")
 
-        self.notes_box = tk.Frame(note_card, bg=CARD)
-        self.notes_box.pack(fill="x", pady=(8, 0))
+        self.notes_box = tk.Frame(self.note_card, bg=CARD)
 
-        # RIGHT COLUMN (QR Code + Mobile access)
-        right = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=16, pady=16, width=276)
+        # RIGHT COLUMN (QR Code + Mobile access — clean, no extra tip text!)
+        right = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=16, pady=16, width=278)
         right.grid(row=0, column=1, sticky="ns")
         right.pack_propagate(False)
 
@@ -627,13 +641,13 @@ class TransferApp(tk.Tk):
 
         self.url_lbl = tk.Label(
             right,
-            text=self.server_url,
+            text="Detectando endereço…",
             bg=CARD2,
-            fg="#93C5FD",
+            fg="#E4E4E7",
             font=("Consolas", 10),
             padx=10,
             pady=8,
-            wraplength=230,
+            wraplength=232,
         )
         self.url_lbl.pack(fill="x", pady=(0, 8))
 
@@ -641,34 +655,17 @@ class TransferApp(tk.Tk):
             right, "📋 Copiar endereço", self._copy_url, bg=BLUE, hover=BLUE_H, fg="#FFFFFF", pady=8
         ).pack(fill="x", pady=(0, 6))
         self._mk_btn(
-            right, "🌐 Abrir no navegador", lambda: webbrowser.open(self.server_url), pady=7, font=("Segoe UI", 9)
-        ).pack(fill="x", pady=(0, 14))
-
-        tk.Frame(right, bg=BORDER, height=1).pack(fill="x", pady=(0, 12))
-
-        chk = tk.Checkbutton(
-            right,
-            text="Manter link no celular ativo\nmesmo se eu fechar esta janela",
-            variable=self.keep_alive_var,
-            bg=CARD,
-            fg=MUTED,
-            selectcolor=CARD2,
-            activebackground=CARD,
-            activeforeground=FG,
-            font=("Segoe UI", 9),
-            justify="left",
-            cursor="hand2",
-        )
-        chk.pack(anchor="w", pady=(0, 10))
+            right, "🌐 Abrir site no navegador", lambda: webbrowser.open(self.server_url), pady=7, font=("Segoe UI", 9)
+        ).pack(fill="x")
 
         tk.Label(
             right,
-            text=f"Pasta dos arquivos:\n{SHARE_DIR}",
+            text=f"Arquivos recebidos em:\n{DOWNLOADS_DIR}",
             bg=CARD,
-            fg="#64748B",
+            fg=SUBTLE,
             font=("Segoe UI", 8),
             justify="left",
-            wraplength=240,
+            wraplength=242,
         ).pack(anchor="w", side="bottom")
 
         # ── Bottom Status Bar ──
@@ -694,38 +691,82 @@ class TransferApp(tk.Tk):
                 if mat[r][c]:
                     x0 = (c + quiet) * cell
                     y0 = (r + quiet) * cell
-                    self.qr_canvas.create_rectangle(x0, y0, x0 + cell, y0 + cell, fill="#0A0F1A", outline="")
+                    self.qr_canvas.create_rectangle(x0, y0, x0 + cell, y0 + cell, fill="#09090B", outline="")
 
     def _set_status(self, msg: str):
         self.status_lbl.configure(text=msg)
 
-    def _boot_server(self):
-        info = start_server_bg()
-        self.after(0, lambda: self._on_server_state(info))
+    def _on_srv_callback(self, running: bool):
+        if not self._server_busy:
+            self._sync_server_button(running)
 
-    def _on_server_state(self, info):
-        if info and info.get("ok"):
-            self.server_online = True
-            self.server_url = info.get("url", self.server_url)
-            self.url_lbl.configure(text=self.server_url)
+    def _sync_server_button(self, running: bool, url: str = None):
+        self._server_busy = False
+        if running:
+            if url:
+                self.server_url = url
+            self.url_lbl.configure(text=self.server_url, fg="#E4E4E7")
             self._draw_qr(self.server_url)
-            self.pill_lbl.configure(text="● Site online no Wi-Fi", bg="#142921", fg="#86EFAC")
-            self.srv_toggle_btn.configure(text="⏻ Parar site")
-            self._set_status(f"Pronto! Acesse {self.server_url} pelo celular ou anexe arquivos aqui.")
+            self.pill_lbl.configure(text="● Servidor ligado", bg="#0F2418", fg="#86EFAC")
+            self._style_btn(self.toggle_srv_btn, "■ Desligar servidor", RED, RED_H, enabled=True)
         else:
-            self.server_online = False
-            self.pill_lbl.configure(text="● Site desligado", bg="#2A161D", fg="#FCA5A5")
-            self.srv_toggle_btn.configure(text="▶ Ligar site")
-            self._set_status("Servidor local desligado. Clique em 'Ligar site' para usar no celular.")
-        self._refresh_files(force=True)
+            self.url_lbl.configure(fg=SUBTLE)
+            self.pill_lbl.configure(text="● Servidor desligado", bg=DANGER_BG, fg="#FCA5A5")
+            self._style_btn(self.toggle_srv_btn, "► Ligar servidor", GREEN, GREEN_H, enabled=True)
 
     def _toggle_server(self):
-        if self.server_online:
-            stop_server_bg()
-            self._on_server_state({"ok": False})
+        if self._server_busy:
+            return
+        if self.srv.running:
+            self._stop_server()
         else:
-            self._set_status("Ligando servidor local…")
-            threading.Thread(target=self._boot_server, daemon=True).start()
+            self._start_server()
+
+    def _start_server(self):
+        if self.srv.running or self._server_busy:
+            return
+        self._server_busy = True
+        self.pill_lbl.configure(text="● Ligando servidor…", bg="#261E0F", fg="#FCD34D")
+        self._style_btn(self.toggle_srv_btn, "⏳ Ligando servidor…", BUSY_BG, BUSY_BG, fg=MUTED, enabled=False)
+        self._set_status("Ligando servidor na rede Wi-Fi…")
+
+        def worker():
+            t0 = time.monotonic()
+            ok, info = self.srv.start()
+            # Brief minimum transition so the user clearly sees "Ligando servidor…" -> "Desligar servidor"
+            rem = 0.22 - (time.monotonic() - t0)
+            if rem > 0:
+                time.sleep(rem)
+
+            def done():
+                if ok:
+                    self._sync_server_button(True, url=info)
+                    self._set_status(f"Servidor ligado! Acesse {info} no celular ou anexe arquivos aqui.")
+                else:
+                    self._sync_server_button(False)
+                    self._set_status(f"Não foi possível ligar o servidor: {info}")
+                    messagebox.showwarning("Servidor não iniciado", str(info))
+
+            self._ui_q.put(done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _stop_server(self):
+        if not self.srv.running or self._server_busy:
+            return
+        self._server_busy = True
+        self.pill_lbl.configure(text="● Desligando…", bg="#261E0F", fg="#FCD34D")
+        self._style_btn(self.toggle_srv_btn, "⏳ Desligando servidor…", BUSY_BG, BUSY_BG, fg=MUTED, enabled=False)
+        self._set_status("Desligando servidor…")
+
+        def worker():
+            self.srv.stop()
+            self._ui_q.put(lambda: (
+                self._sync_server_button(False),
+                self._set_status("Servidor desligado. Clique em 'Ligar servidor' para religar."),
+            ))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _copy_url(self):
         self.clipboard_clear()
@@ -734,86 +775,63 @@ class TransferApp(tk.Tk):
 
     def _open_folder(self):
         try:
-            os.startfile(str(SHARE_DIR))
+            os.startfile(str(DOWNLOADS_DIR))
         except Exception as exc:
             messagebox.showerror("Erro", str(exc))
 
     def _attach_files(self):
         paths = filedialog.askopenfilenames(
             title="Escolher arquivos para enviar ao celular (qualquer tipo)",
+            initialdir=str(DOWNLOADS_DIR),
             filetypes=[("Todos os arquivos", "*.*")],
         )
         if not paths:
             return
-        self.prog_frame.pack(fill="x")
-        threading.Thread(target=self._copy_worker, args=(list(paths),), daemon=True).start()
-
-    def _copy_worker(self, paths):
-        total = len(paths)
         ok = 0
-        for idx, src_str in enumerate(paths, 1):
-            src = pathlib.Path(src_str)
-            if not src.is_file():
-                continue
-            dest = unique_dest(src.name)
-            part = SHARE_DIR / f".copy-{idx}-{os.getpid()}.uploading.part"
-            sz = src.stat().st_size
-            copied = 0
-            self.after(0, lambda i=idx, n=src.name: (self.prog_lbl.configure(text=f"Anexando ({i}/{total}): {n}"), self.prog_bar.configure(value=0)))
-            try:
-                with open(src, "rb") as fin, open(part, "wb") as fout:
-                    while True:
-                        buf = fin.read(512 * 1024)
-                        if not buf:
-                            break
-                        fout.write(buf)
-                        copied += len(buf)
-                        if sz > 0:
-                            pct = int(copied * 100 / sz)
-                            self.after(0, lambda p=pct: self.prog_bar.configure(value=p))
-                shutil.move(str(part), str(dest))
+        for src_str in paths:
+            p = pathlib.Path(src_str)
+            if p.is_file():
+                ht_server.register_file(p, source="pc")
                 ok += 1
-            except Exception as exc:
-                part.unlink(missing_ok=True)
-                self.after(0, lambda e=str(exc): self._set_status(f"Erro ao anexar: {e}"))
+        self._refresh_files(force=True)
+        self._set_status(f"{ok} arquivo(s) pronto(s) para baixar no celular!")
 
-        def finish():
-            self.prog_frame.pack_forget()
-            self._refresh_files(force=True)
-            self._set_status(f"{ok} arquivo(s) pronto(s) para baixar no celular!")
-
-        self.after(0, finish)
-
-    def _selected_names(self):
-        return [self.tree.item(iid, "values")[0] for iid in self.tree.selection()]
+    def _selected_items(self):
+        out = []
+        for iid in self.tree.selection():
+            it = self._items_by_iid.get(iid)
+            if it:
+                out.append(it)
+        return out
 
     def _open_selected(self):
-        names = self._selected_names()
-        if not names:
+        items = self._selected_items()
+        if not items:
             return
-        p = SHARE_DIR / names[0]
+        p = pathlib.Path(items[0]["path"])
         if p.exists():
             os.startfile(str(p))
 
     def _reveal_selected(self):
-        names = self._selected_names()
-        if not names:
+        items = self._selected_items()
+        if not items:
             self._open_folder()
             return
-        p = SHARE_DIR / names[0]
+        p = pathlib.Path(items[0]["path"])
         if p.exists():
             subprocess.Popen(["explorer.exe", f"/select,{p}"])
 
     def _save_copy_selected(self):
-        names = self._selected_names()
-        if not names:
+        items = self._selected_items()
+        if not items:
             self._set_status("Selecione um arquivo na lista primeiro.")
             return
-        src = SHARE_DIR / names[0]
+        src = pathlib.Path(items[0]["path"])
         if not src.exists():
             return
         dst = filedialog.asksaveasfilename(
             title="Salvar cópia em…",
+            initialdir=str(DOWNLOADS_DIR),
             initialfile=src.name,
             defaultextension=src.suffix,
             filetypes=[("Todos os arquivos", "*.*")],
@@ -823,62 +841,42 @@ class TransferApp(tk.Tk):
             self._set_status(f"Salvo em: {dst}")
 
     def _delete_selected(self):
-        names = self._selected_names()
-        if not names:
+        items = self._selected_items()
+        if not items:
             return
-        msg = f'Apagar "{names[0]}"?' if len(names) == 1 else f"Apagar {len(names)} arquivos selecionados?"
-        if not messagebox.askyesno("Confirmar exclusão", msg):
+        msg = f'Remover "{items[0]["name"]}" da lista do HomeTransfer?' if len(items) == 1 else f"Remover {len(items)} arquivos da lista do HomeTransfer?"
+        if not messagebox.askyesno("Remover da lista", msg):
             return
-        for name in names:
-            p = SHARE_DIR / name
-            try:
-                if p.exists():
-                    p.unlink()
-            except Exception:
-                pass
+        for it in items:
+            ht_server.unregister_file(it["id"], delete_from_disk=False)
         self._refresh_files(force=True)
-        self._set_status("Arquivo(s) apagado(s).")
+        self._set_status("Removido da lista (os arquivos originais continuam salvos no PC).")
 
     def _send_note(self):
         txt = self.note_entry.get().strip()
         if not txt:
             return
-        if not self.server_online:
-            self._set_status("Ligue o site primeiro para enviar textos ao celular.")
-            return
-
-        def worker():
-            try:
-                req = urllib.request.Request(
-                    f"http://127.0.0.1:{PORT}/api/note",
-                    data=json.dumps({"text": txt}).encode("utf-8"),
-                    method="POST",
-                    headers={"Content-Type": "application/json", "X-Local-App": "1"},
-                )
-                urllib.request.urlopen(req, timeout=3)
-                self.after(0, lambda: (self.note_entry.delete(0, "end"), self._set_status("Texto enviado!"), self._refresh_files(force=True)))
-            except Exception as exc:
-                self.after(0, lambda e=str(exc): self._set_status(f"Erro ao enviar texto: {e}"))
-
-        threading.Thread(target=worker, daemon=True).start()
+        ht_server.add_note(txt)
+        self.note_entry.delete(0, "end")
+        self._set_status("Texto adicionado!")
+        self._refresh_files(force=True)
 
     def _delete_note(self, nid: str):
-        def worker():
-            try:
-                req = urllib.request.Request(
-                    f"http://127.0.0.1:{PORT}/api/note/{urllib.parse.quote(nid)}",
-                    method="DELETE",
-                    headers={"X-Local-App": "1"},
-                )
-                urllib.request.urlopen(req, timeout=3)
-                self.after(0, lambda: self._refresh_files(force=True))
-            except Exception:
-                pass
-        threading.Thread(target=worker, daemon=True).start()
+        ht_server.delete_note(nid)
+        self._refresh_files(force=True)
 
     def _render_notes(self, notes):
         for w in self.notes_box.winfo_children():
             w.destroy()
+        if not notes:
+            if self._notes_packed:
+                self.notes_box.pack_forget()
+                self._notes_packed = False
+            self.notes_box.configure(height=1)
+            return
+        if not self._notes_packed:
+            self.notes_box.pack(fill="x", pady=(8, 0))
+            self._notes_packed = True
         for n in notes[:4]:
             row = tk.Frame(self.notes_box, bg=CARD2, padx=8, pady=5)
             row.pack(fill="x", pady=2)
@@ -899,7 +897,7 @@ class TransferApp(tk.Tk):
                 row,
                 "✕",
                 lambda nid=n.get("id", ""): self._delete_note(nid),
-                bg="#2A161D",
+                bg=DANGER_BG,
                 hover=RED,
                 fg="#FCA5A5",
                 padx=6,
@@ -908,89 +906,46 @@ class TransferApp(tk.Tk):
             ).pack(side="left")
 
     def _refresh_files(self, force=False):
-        items = []
-        for p in SHARE_DIR.iterdir():
-            if not p.is_file() or p.name.endswith(".uploading.part"):
-                continue
-            try:
-                st = p.stat()
-                items.append((
-                    p.name,
-                    (p.suffix.lstrip(".").upper() or "ARQ")[:6],
-                    fmt_size(st.st_size),
-                    datetime.datetime.fromtimestamp(st.st_mtime).strftime("%d/%m %H:%M"),
-                    int(st.st_mtime),
-                    st.st_size,
-                ))
-            except OSError:
-                continue
-        items.sort(key=lambda x: x[4], reverse=True)
-
-        notes = self.notes_data
-        sig = ([(i[0], i[4], i[5]) for i in items], notes)
+        items = ht_server.list_shared_files()
+        notes = ht_server.get_notes()
+        sig = ([(i["id"], i["mtime"], i["size"]) for i in items], notes)
         if not force and sig == self.last_sig:
             return
 
-        prev_names = {x[0] for x in self.last_sig[0]} if self.last_sig else set()
-        new_names = [x[0] for x in items if x[0] not in prev_names]
+        prev_ids = {x[0] for x in self.last_sig[0]} if self.last_sig else set()
+        new_items = [i for i in items if i["id"] not in prev_ids]
         self.last_sig = sig
 
-        sel = set(self._selected_names())
+        sel_ids = {it["id"] for it in self._selected_items()}
         self.tree.delete(*self.tree.get_children())
-        for name, ext, sz, dt, _, _ in items:
-            iid = self.tree.insert("", "end", values=(name, ext, sz, dt))
-            if name in sel:
+        self._items_by_iid = {}
+        for it in items:
+            ext = (it["ext"].upper() or "ARQ")[:6]
+            iid = self.tree.insert("", "end", values=(it["name"], ext, fmt_size(it["size"]), it["date"]))
+            self._items_by_iid[iid] = it
+            if it["id"] in sel_ids:
                 self.tree.selection_add(iid)
 
         self.files_title.configure(text=f"Arquivos disponíveis ({len(items)})")
         self._render_notes(notes)
-        if prev_names and new_names:
-            self._set_status(f"Novo arquivo recebido: {new_names[0]}")
+        if prev_ids and new_items:
+            self._set_status(f"Novo arquivo salvo em Downloads: {new_items[0]['name']}")
 
     def _poll_loop(self):
-        def fetch():
-            info = None
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/api/files", timeout=1.2) as r:
-                    if r.status == 200:
-                        info = json.loads(r.read().decode("utf-8"))
-            except Exception:
-                info = None
-
-            def apply():
-                if info and info.get("ok"):
-                    if not self.server_online:
-                        self.server_online = True
-                        self.pill_lbl.configure(text="● Site online no Wi-Fi", bg="#142921", fg="#86EFAC")
-                        self.srv_toggle_btn.configure(text="⏻ Parar site")
-                    url = info.get("url")
-                    if url and url != self.server_url:
-                        self.server_url = url
-                        self.url_lbl.configure(text=url)
-                        self._draw_qr(url)
-                    self.notes_data = info.get("notes", [])
-                else:
-                    if self.server_online:
-                        self.server_online = False
-                        self.pill_lbl.configure(text="● Site desligado", bg="#2A161D", fg="#FCA5A5")
-                        self.srv_toggle_btn.configure(text="▶ Ligar site")
-                self._refresh_files(force=False)
-
-            self.after(0, apply)
-
-        threading.Thread(target=fetch, daemon=True).start()
-        self.after(2200, self._poll_loop)
+        self._refresh_files(force=False)
+        self.after(1500, self._poll_loop)
 
     def _on_close(self):
-        if not self.keep_alive_var.get() and self.server_online:
-            stop_server_bg()
+        if self.srv.running:
+            self.srv.stop()
         self.destroy()
 
 
 if __name__ == "__main__":
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        pass
-    app = TransferApp()
+    if os.name == "nt":
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+    app = HomeTransferApp()
     app.mainloop()
